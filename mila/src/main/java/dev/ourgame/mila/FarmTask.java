@@ -10,7 +10,10 @@ import org.bukkit.block.data.Directional;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -154,34 +157,51 @@ final class FarmTask extends Task {
         return planting ? emptyBed(b) != null : ripe(b);
     }
 
+    /** Work found by the last scan, nearest first; scanned again only when it runs out. */
+    private final java.util.ArrayDeque<Block> work = new java.util.ArrayDeque<>();
+
     private void findWork() {
+        findWork(true);
+    }
+
+    private void findWork(boolean mayScan) {
+        target = null;
+        while (!work.isEmpty()) {
+            Block b = work.pollFirst();
+            if (skip.contains(b)) continue;
+            if (ripe(b)) {
+                target = b;
+                planting = false;
+                return;
+            }
+            if (emptyBed(b) != null) {
+                target = b;
+                planting = true;
+                return;
+            }
+        }
+        if (!mayScan) return;
+        scan();
+        findWork(false);
+    }
+
+    private void scan() {
         World w = center.getWorld();
         Location me = c.entity.getLocation();
-        Block best = null;
-        boolean bestPlant = false;
-        double bd = Double.MAX_VALUE;
+        List<Block> found = new ArrayList<>();
         int cx = center.getBlockX(), cy = center.getBlockY(), cz = center.getBlockZ();
         for (int x = cx - radius; x <= cx + radius; x++) {
             for (int z = cz - radius; z <= cz + radius; z++) {
                 for (int y = cy - 3; y <= cy + 3; y++) {
                     Block b = PathFinder.block(w, x, y, z);
                     if (b == null || skip.contains(b)) continue;
-                    boolean plant = false;
-                    if (!ripe(b)) {
-                        if (emptyBed(b) == null) continue;
-                        plant = true;
-                    }
-                    double d = b.getLocation().distanceSquared(me) + (plant ? 4 : 0);
-                    if (d < bd) {
-                        bd = d;
-                        best = b;
-                        bestPlant = plant;
-                    }
+                    if (ripe(b) || emptyBed(b) != null) found.add(b);
                 }
             }
         }
-        target = best;
-        planting = bestPlant;
+        // harvest first, then the empty beds; each group nearest first
+        found.sort(Comparator.comparingDouble(b -> b.getLocation().distanceSquared(me) + (ripe(b) ? 0 : 1e6)));
+        work.addAll(found);
     }
 
     /** Baritone's FarmProcess rules: fully grown crops; pumpkins and melons grown from a stem; cane, bamboo, cactus above the base. */

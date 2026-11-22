@@ -134,6 +134,12 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
 
     private void applyVisibility(Companion c, Player viewer) {
         boolean ownSkin = fallbackProfile == null || withPack.contains(viewer.getUniqueId());
+        Player owner = Bukkit.getPlayer(c.owner);
+        if (owner != null && !viewer.equals(owner) && !viewer.canSee(owner)) {   // vanished owner: hide her too
+            if (c.entity != null && c.entity.isValid()) viewer.hideEntity(this, c.entity);
+            if (c.twin != null && c.twin.isValid()) viewer.hideEntity(this, c.twin);
+            return;
+        }
         // visibility is switched both ways explicitly, so turning the fallback skin off and on with /mila reload works too
         if (c.entity != null && c.entity.isValid() && c.entity.isVisibleByDefault() == (fallbackProfile != null)) {
             c.entity.setVisibleByDefault(fallbackProfile == null);
@@ -163,6 +169,49 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
 
     Settings settings() {
         return settings;
+    }
+
+    private java.lang.reflect.Method authCheck;
+    private Object authApi;
+    private boolean authLookedUp;
+
+    /**
+     * With AuthMe (offline-mode servers) anyone can join under any name, so her owner counts only after /login:
+     * until then she does not appear and does not obey.
+     */
+    boolean authed(Player p) {
+        if (!authLookedUp) {
+            authLookedUp = true;
+            org.bukkit.plugin.Plugin am = Bukkit.getPluginManager().getPlugin("AuthMe");
+            if (am != null && am.isEnabled()) {
+                try {
+                    Class<?> api = Class.forName("fr.xephi.authme.api.v3.AuthMeApi", true, am.getClass().getClassLoader());
+                    authApi = api.getMethod("getInstance").invoke(null);
+                    authCheck = api.getMethod("isAuthenticated", Player.class);
+                    getLogger().info("AuthMe found: companions appear after /login");
+                } catch (ReflectiveOperationException | LinkageError e) {
+                    getLogger().warning("AuthMe is installed but its API could not be used: " + e);
+                }
+            }
+        }
+        if (authCheck == null) return true;
+        try {
+            return Boolean.TRUE.equals(authCheck.invoke(authApi, p));
+        } catch (ReflectiveOperationException e) {
+            return true;
+        }
+    }
+
+    /** Blocks she must not break or place for this owner: outside the world border, or vanilla spawn protection. */
+    boolean protectedBlock(Block b, Player owner) {
+        World w = b.getWorld();
+        if (!w.getWorldBorder().isInside(b.getLocation().add(0.5, 0, 0.5))) return true;
+        int r = getServer().getSpawnRadius();
+        if (r > 0 && owner != null && !owner.isOp() && w.equals(Bukkit.getWorlds().get(0)) && !Bukkit.getOperators().isEmpty()) {
+            Location s = w.getSpawnLocation();
+            return Math.max(Math.abs(b.getX() - s.getBlockX()), Math.abs(b.getZ() - s.getBlockZ())) <= r;
+        }
+        return false;
     }
 
     ResolvableProfile profile() {
@@ -201,8 +250,21 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
         return c;
     }
 
+    /** Nanoseconds of path searching all companions may still use this tick. */
+    private long pathBudgetLeft;
+
+    /** A slice for one search: at most 2 ms, and never more than what is left of the per-tick budget. */
+    long pathBudget() {
+        return Math.min(2_000_000L, pathBudgetLeft);
+    }
+
+    void usePathBudget(long nanos) {
+        pathBudgetLeft -= nanos;
+    }
+
     private void tickAll() {
         tick++;
+        pathBudgetLeft = settings.pathBudgetMs() * 1_000_000L;
         for (Companion c : new ArrayList<>(companions.values())) {
             Player p = Bukkit.getPlayer(c.owner);
             if (p == null) continue;
@@ -216,6 +278,13 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
             }
         }
         if (tick % 6000 == 0) for (Companion c : companions.values()) c.save();
+        if (tick % 40 == 0) {
+            for (Companion c : companions.values()) {
+                Player p = Bukkit.getPlayer(c.owner);
+                if (p != null && c.isSpawned() && !authed(p)) c.despawnEntity();   // /logout
+                applyVisibility(c);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ command
@@ -242,6 +311,10 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
             sender.sendMessage("Only players have a companion. Admin: /mila reload");
             return true;
         }
+        if (!authed(p)) {
+            p.sendMessage(Component.text("Сначала войди в аккаунт: /login", NamedTextColor.RED));
+            return true;
+        }
         Companion c = companion(p);
         c.ownerName = p.getName();
         switch (sub) {
@@ -254,7 +327,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
             case "bag" -> c.openBag(p);
             case "info" -> c.info(p);
             case "name" -> {
-                if (args.length < 2) p.sendMessage(Component.text("Пример: /mila name Мила", NamedTextColor.GRAY));
+                if (args.length < 2) p.sendMessage(Component.text("Пример: /mila name Lily", NamedTextColor.GRAY));
                 else c.rename(p, String.join(" ", List.of(args).subList(1, args.length)));
             }
             case "bye" -> c.dismiss(p);
@@ -275,7 +348,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
                 }
             }
             case "resources" -> p.sendMessage(resourcesLine());
-            case "light" -> c.toggleLight(p);
+            case "light" -> c.setLight(p, args.length < 2 ? null : args[1]);
             case "give" -> c.giveHeld(p);
             case "mine", "chop", "farm", "hunt", "guard", "fish", "collect", "deposit", "fetch" -> work(p, c, sub, args);
             default -> help(p, c);
@@ -305,7 +378,8 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
     private void work(Player p, Companion c, String sub, String[] args) {
         if (!c.requireOut(p)) return;
         if (!c.entity.getWorld().equals(p.getWorld()) || c.entity.getLocation().distance(p.getLocation()) > 32) {
-            Companion.hint(p, c.name + " далеко. Позови её (/mila) и дай задание рядом с ней.");
+            Companion.hint(p, c.name + " далеко. Позови её (/mila) и дай задание рядом с ней."
+                    + (c.task != null ? " Сейчас она " + c.task.title + "." : ""));
             return;
         }
         switch (sub) {
@@ -322,8 +396,10 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
                     p.sendMessage(resourcesLine());
                     return;
                 }
-                if (r.needsPickaxe() && c.count(it -> it.getType().name().endsWith("_PICKAXE")) == 0) {
-                    c.say(p, "Мне нужна кирка! Положи её в мой рюкзак: /mila bag");
+                if (!Mining.canHarvestAll(c.bag, r.blocks())) {
+                    c.say(p, r.needsPickaxe() && c.count(it -> it.getType().name().endsWith("_PICKAXE")) == 0
+                            ? "Мне нужна кирка! Дай её мне: возьми в руку и /mila give"
+                            : "Этой киркой " + r.label() + " не добыть, нужна получше (для железа — каменная, для алмазов — железная).");
                     return;
                 }
                 Location chest = c.workChest(p, true);
@@ -366,7 +442,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
                         }
                         if (type == null || !(HuntTask.GAME.contains(type) || (type.getEntityClass() != null
                                 && org.bukkit.entity.Enemy.class.isAssignableFrom(type.getEntityClass())))) {
-                            Companion.hint(p, "На кого охотиться: monsters (монстры), корова, свинья, курица, овца, кролик, зомби, скелет, паук…");
+                            Companion.hint(p, "На кого охотиться: monsters, cow, pig, chicken, sheep, rabbit, zombie, skeleton, spider…");
                             return;
                         }
                     }
@@ -374,7 +450,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
                 }
                 int n = number(args, amountArg, 5);
                 if (n < 0) {
-                    Companion.hint(p, "Например: /mila hunt корова 3");
+                    Companion.hint(p, "Например: /mila hunt cow 3");
                     return;
                 }
                 Location chest = c.workChest(p, false);
@@ -446,13 +522,13 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
                 {"/mila mine <ресурс> [кол-во]", "копать: iron, coal, diamond… (/mila resources)"},
                 {"/mila chop [кол-во]", "рубить деревья и сажать саженцы"},
                 {"/mila farm [радиус]", "собирать урожай, сажать заново, засеивать грядки"},
-                {"/mila hunt [моб] [кол-во]", "охотиться: monsters, корова, свинья…"},
+                {"/mila hunt [моб] [кол-во]", "охотиться: monsters, cow, pig, chicken…"},
                 {"/mila guard [радиус]", "охранять это место от монстров"},
                 {"/mila fish [кол-во]", "рыбачить (нужна удочка)"},
                 {"/mila collect [радиус]", "собрать валяющиеся предметы"},
                 {"/mila deposit", "выложить рюкзак в сундук"},
                 {"/mila fetch <предмет> [кол-во]", "принести предмет из сундука"},
-                {"/mila light", "ставить факелы в тёмных местах (вкл/выкл)"},
+                {"/mila light [on|off]", "ставить факелы в тёмных местах"},
                 {"#", "Вместе"},
                 {"/mila gift", "подарить то, что в руке"},
                 {"/mila hug", "обнять (отношения от " + settings.hugAt() + ")"},
@@ -570,7 +646,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
 
     private void handleClick(Player p, Entity clicked, EquipmentSlot hand) {
         if (settings.debug()) getLogger().info("click: " + p.getName() + " -> " + clicked.getType() + " hand " + hand);
-        if (!isCompanion(clicked) || hand != EquipmentSlot.HAND) return;
+        if (!isCompanion(clicked) || hand != EquipmentSlot.HAND || !authed(p)) return;
         Long last = lastClick.put(p.getUniqueId(), tick);
         if (last != null && last == tick) return;
         Companion c = companionOf(clicked);
@@ -591,6 +667,7 @@ public final class MilaPlugin extends JavaPlugin implements Listener, TabExecuto
         if (attacker == null) return;
         Companion c = companionOf(event.getEntity());
         if (c == null) return;
+        if (!authed(attacker)) return;
         if (attacker.getUniqueId().equals(c.owner)) c.hitByOwner(attacker);
         else c.hitByStranger(attacker);
     }

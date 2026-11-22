@@ -19,6 +19,7 @@ run-speed: 6.2           # when she is far behind, fighting or coming for a hug
 follow-distance: 2.5     # she stops this close to her owner
 teleport-distance: 24    # farther than this (or stuck for 5 s, or another world): she teleports to her owner
 path-nodes: 2000         # path search limit per plan (she plans about once a second while walking)
+path-budget-ms: 4        # all companions together search paths for work at most this long per server tick (50 ms)
 
 affection:               # 0..100, grows while you spend time together and from gifts
   minutes-per-point: 3   # +1 for every N minutes she is out and within 16 blocks of her owner

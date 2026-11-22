@@ -28,7 +28,7 @@ Above her head: her name, and under it her owner's nick (gold) and what she is d
 | `/mila collect [radius]` | pick up items lying around |
 | `/mila deposit` | empty her backpack into the chest (she keeps tools) |
 | `/mila fetch <item> [n]` | bring an item from the chest, e.g. `/mila fetch bread 5` |
-| `/mila light` | on/off: she puts torches from her backpack down in dark places |
+| `/mila light [on\|off]` | she puts torches from her backpack down in dark places |
 | `/mila gift` | give her the item in your hand (right click on her does the same) |
 | `/mila hug` / `kiss` | hug (affection 10) / kiss on the cheek (affection 40) |
 | `/mila name <имя>` | rename your companion |
@@ -43,7 +43,8 @@ Jobs that produce loot use the chest you look at when typing the command; otherw
   pickaxe, like for a player), the best sword or axe for fights, a fishing rod for fishing. Tools wear out
   (Unbreaking counts). Break times follow the vanilla formula.
 - **Rules from Baritone.** Path finding is A* in ticks where a block in the way costs its break time
-  (moves: walk, step up, drop, dig down), and long trips are walked in segments, after
+  (moves: walk, step up, drop, dig down; weighted heuristic when digging, so she tunnels toward the ore instead of
+  wandering through caves), and long trips are walked in segments, after
   [Baritone](https://github.com/cabaletta/baritone) (LGPL-3.0). The code is written for the server API: Baritone is
   a client mod that steers the player's own keyboard and camera, so its code cannot run on a server.
   From Baritone's `avoidBreaking`: she never breaks a block next to lava or water, under liquid, ice, infested
@@ -55,6 +56,8 @@ Jobs that produce loot use the chest you look at when typing the command; otherw
   She chops only trees with natural leaves (player-placed leaves are "persistent"). She hunts only adult farm
   animals without a name or leash, and always leaves two adults of a kind nearby. She does not pick up items other
   players threw away.
+- **Natural terrain** includes stone and deepslate kinds, dirt kinds, sand, gravel, clay, ores, all terracotta
+  (badlands), nylium and nether rock, end stone, sculk, dripstone, ice and snow blocks.
 - **Mining.** The resource is searched in the loaded chunks around her (7 x 7 chunks, copied on the main thread and
   scanned off it), nearest first, whole veins at a time. When her bag is full or she has enough she walks back to the
   chest (if the way back takes too long, she teleports there). While she works, the chunks around her stay loaded.
@@ -65,6 +68,22 @@ Jobs that produce loot use the chest you look at when typing the command; otherw
   skin (`skin.fallback`, default `minecraft:entity/player/slim/noor`) is shown to them instead; the plugin hides one
   of the two per player, following the resource pack status each client reports.
 - Data: `plugins/Mila/players/<uuid>.yml` (name, affection, mode, backpack, chest, torches, last call).
+
+## Live server notes (checked with the live plugin set on a test server)
+
+- **AuthMe**: she appears and obeys only after `/login` (anyone can join under any name on an offline-mode server, so
+  before login nobody can open her backpack). `/logout` sends her away.
+- **CommandWhitelist**: add `mila` to the allowed commands of the player group, otherwise players get "No such command".
+- **NBTShield 2.1.0**: with `unicode-protection: true` it kicks for any Cyrillic letter in chat or commands (its
+  whitelist has no Cyrillic). Mila's help and hints use English subcommands (`/mila hunt cow`); the Russian aliases
+  (`/mila обнять`) only work where that protection is off.
+- **Essentials vanish**: players who cannot see a vanished owner do not see their companion either.
+- **Spawn protection and the world border**: she does not break or place blocks inside vanilla spawn protection
+  (unless her owner is op) or outside the border; `BlockBreakEvent`/`BlockPlaceEvent` go out as her owner's, so claim
+  plugins and CoreProtect see her work as her owner's.
+- **Spawning refused** (WorldGuard `block-plugin-spawning`, entity limiters): she says the place is protected.
+- **Lag**: path searches (following, work) run in slices of a shared budget, `path-budget-ms` (4 ms) per tick for all
+  companions together. Two companions mining at once kept the server at about 5 ms per tick.
 
 ## Build
 

@@ -42,6 +42,8 @@ final class MineTask extends Task {
     private Block target;
     private boolean scanning;
     private boolean scannedOnce;
+    private int validSinceScan;                         // targets the last scan gave that were still worth going for
+    private long nextScanAt;
     private int fails;
     private int got;
     private Deliver deliver;
@@ -86,8 +88,9 @@ final class MineTask extends Task {
                 c.say(owner, "Сундук полон, остальное у меня в рюкзаке.");
                 return true;
             }
-            if (finishing || got >= amount) {
-                c.say(owner, trees ? "Готово, дерево в сундуке!" : "Готово! Добыла " + got + " " + what + ".");
+            if (finishing) return true;                     // giveUp already said why
+            if (got >= amount) {
+                c.say(owner, "Готово! " + (trees ? "Нарубила " + got + " шт." : "Добыла " + got + " шт.: " + label + "."));
                 return true;
             }
             c.nav.reset();
@@ -97,6 +100,10 @@ final class MineTask extends Task {
             deliver = new Deliver(chest, Mining::isEquipment, !trees);
             return false;
         }
+        if (!trees && !Mining.canHarvestAll(c.bag, blocks)) {          // the pickaxe broke
+            c.say(owner, "Мне нечем добывать " + label + ": нужна кирка получше. Дай её мне (/mila give).");
+            return giveUp(owner, "нет подходящей кирки");
+        }
         if (trees && now - lastPickup > 40) {          // saplings, sticks and apples falling from the leaves
             lastPickup = now;
             c.pickUp(5, it -> Tag.SAPLINGS.isTagged(it.getType()) || it.getType() == Material.STICK || it.getType() == Material.APPLE
@@ -105,18 +112,20 @@ final class MineTask extends Task {
         if (target == null) {
             target = next(owner);
             if (target == null) {
-                if (!scanning && scannedOnce && queue.isEmpty()) return giveUp(owner, "рядом больше нет " + what);
+                if (!scanning && scannedOnce && queue.isEmpty() && validSinceScan == 0) return giveUp(owner, "рядом больше нет " + what);
                 return false;
             }
             c.nav.reset();
         }
-        if (!valid(target)) {
+        if (!valid(target) || c.plugin().protectedBlock(target, owner)) {
             target = null;
             return false;
         }
         DigPathFinder.Goal goal = trees ? DigPathFinder.withinReach(target, 4.0) : DigPathFinder.nextTo(target);
         int r = c.nav.go(owner, goal, speed(), !trees, false);
         if (r == Navigator.STUCK) {
+            if (c.settings().debug()) c.plugin().getLogger().info("mine: cannot reach " + target.getType() + " at "
+                    + target.getX() + " " + target.getY() + " " + target.getZ() + "; on the way: " + lineReport(target));
             skip.add(target);
             target = null;
             if (++fails > MAX_TARGET_FAILS) return giveUp(owner, "не могу добраться до " + what);
@@ -140,6 +149,24 @@ final class MineTask extends Task {
         }
         if (trees) replant(owner, done);
         return false;
+    }
+
+    /** Debug: what lies on the straight line from her to the target, and which of it she may not break. */
+    private String lineReport(Block t) {
+        Location from = c.entity.getLocation().add(0, 1, 0);
+        org.bukkit.util.Vector d = t.getLocation().add(0.5, 0.5, 0.5).toVector().subtract(from.toVector());
+        int steps = (int) Math.ceil(d.length());
+        StringBuilder sb = new StringBuilder();
+        Block last = null;
+        for (int i = 1; i <= steps; i++) {
+            Block b = from.clone().add(d.clone().multiply(i / (double) steps)).getBlock();
+            if (b.equals(last)) continue;
+            last = b;
+            if (PathFinder.passable(b)) continue;
+            String why = !Mining.natural(b.getType()) ? "not natural" : Mining.avoidBreaking(b) ? "near liquid" : c.forbidden.contains(b) ? "forbidden" : "ok";
+            sb.append(b.getType().name().toLowerCase()).append('(').append(why).append(") ");
+        }
+        return sb.toString();
     }
 
     private boolean giveUp(Player owner, String why) {
@@ -169,9 +196,16 @@ final class MineTask extends Task {
     private Block next(Player owner) {
         while (!queue.isEmpty()) {
             Block b = queue.pollFirst();
-            if (valid(b)) return b;
+            if (valid(b)) {
+                validSinceScan++;
+                return b;
+            }
         }
-        if (!scanning) scan(owner);
+        long now = c.plugin().tick();
+        if (!scanning && now >= nextScanAt && (!scannedOnce || validSinceScan > 0)) {
+            nextScanAt = now + 100;                         // at most one scan per 5 seconds
+            scan(owner);
+        }
         return null;
     }
 
@@ -181,12 +215,15 @@ final class MineTask extends Task {
         Location at = c.entity.getLocation();
         World w = at.getWorld();
         int cx = at.getBlockX() >> 4, cz = at.getBlockZ() >> 4;
+        long t0 = System.nanoTime();
         List<ChunkSnapshot> snaps = new ArrayList<>();
         for (int dx = -SCAN_CHUNKS; dx <= SCAN_CHUNKS; dx++) {
             for (int dz = -SCAN_CHUNKS; dz <= SCAN_CHUNKS; dz++) {
                 if (w.isChunkLoaded(cx + dx, cz + dz)) snaps.add(w.getChunkAt(cx + dx, cz + dz).getChunkSnapshot(false, false, false));
             }
         }
+        long copyMs = (System.nanoTime() - t0) / 1_000_000;
+        if (c.settings().debug()) c.plugin().getLogger().info("mine scan: copied " + snaps.size() + " chunks in " + copyMs + " ms");
         int minY = w.getMinHeight(), maxY = w.getMaxHeight();
         double ax = at.getX(), ay = at.getY(), az = at.getZ();
         Set<Material> types = Set.copyOf(blocks);
@@ -213,6 +250,7 @@ final class MineTask extends Task {
                 for (int[] p : top) queue.addLast(w.getBlockAt(p[0], p[1], p[2]));
                 scanning = false;
                 scannedOnce = true;
+                validSinceScan = 0;
             });
         });
     }

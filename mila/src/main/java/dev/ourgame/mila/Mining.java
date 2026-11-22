@@ -30,7 +30,8 @@ final class Mining {
 
     static {
         for (String n : new String[]{"GRAVEL", "CLAY", "CALCITE", "DRIPSTONE_BLOCK", "SMOOTH_BASALT", "SOUL_SAND", "SOUL_SOIL",
-                "END_STONE", "SNOW_BLOCK", "SANDSTONE", "RED_SANDSTONE", "TERRACOTTA", "AMETHYST_BLOCK", "POWDER_SNOW"}) {
+                "END_STONE", "SNOW_BLOCK", "SANDSTONE", "RED_SANDSTONE", "TERRACOTTA", "AMETHYST_BLOCK", "POWDER_SNOW",
+                "SCULK", "POINTED_DRIPSTONE", "MAGMA_BLOCK", "RAW_IRON_BLOCK", "RAW_COPPER_BLOCK", "PACKED_ICE"}) {
             Material m = Material.matchMaterial(n);
             if (m != null) EXTRA_NATURAL.add(m);
         }
@@ -42,8 +43,9 @@ final class Mining {
 
     static boolean natural(Material m) {
         if (m == Material.SUSPICIOUS_SAND || m == Material.SUSPICIOUS_GRAVEL) return false;
+        // colored terracotta makes up whole badlands mountains; nylium covers the nether forests
         return Tag.BASE_STONE_OVERWORLD.isTagged(m) || Tag.BASE_STONE_NETHER.isTagged(m) || Tag.DIRT.isTagged(m)
-                || Tag.SAND.isTagged(m) || isOre(m) || EXTRA_NATURAL.contains(m);
+                || Tag.SAND.isTagged(m) || Tag.TERRACOTTA.isTagged(m) || Tag.NYLIUM.isTagged(m) || isOre(m) || EXTRA_NATURAL.contains(m);
     }
 
     /** Baritone's avoidBreaking: ice and infested blocks, and blocks that hold back liquids or unsupported gravel. */
@@ -91,6 +93,23 @@ final class Mining {
     static boolean canHarvest(Block b, ItemStack tool) {
         BlockData bd = b.getBlockData();
         return !bd.requiresCorrectToolForDrops() || (tool != null && !tool.getType().isAir() && bd.isPreferredTool(tool));
+    }
+
+    /** True when some tool in the bag (or bare hands) gets drops from every one of these block types. */
+    static boolean canHarvestAll(Inventory bag, java.util.Collection<Material> types) {
+        for (Material m : types) {
+            BlockData bd = m.createBlockData();
+            if (!bd.requiresCorrectToolForDrops()) continue;
+            boolean ok = false;
+            for (ItemStack it : bag.getStorageContents()) {
+                if (isTool(it) && bd.isPreferredTool(it)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) return false;
+        }
+        return true;
     }
 
     static boolean isTool(ItemStack it) {
@@ -192,9 +211,11 @@ final class Mining {
             for (int dx = -3; dx <= 3; dx++) {
                 for (int dz = -3; dz <= 3; dz++) {
                     Block b = PathFinder.block(w, log.getX() + dx, log.getY() + dy, log.getZ() + dz);
-                    if (b != null && Tag.LEAVES.isTagged(b.getType()) && b.getBlockData() instanceof Leaves lv && !lv.isPersistent()) {
-                        return true;
-                    }
+                    if (b == null) continue;
+                    if (Tag.LEAVES.isTagged(b.getType()) && b.getBlockData() instanceof Leaves lv && !lv.isPersistent()) return true;
+                    // huge nether fungi grow wart blocks instead of leaves
+                    Material m = b.getType();
+                    if (m == Material.NETHER_WART_BLOCK || m == Material.WARPED_WART_BLOCK || m == Material.SHROOMLIGHT) return true;
                 }
             }
         }

@@ -247,6 +247,10 @@ final class Companion {
         removeBodies();
         // With the fallback skin on, nobody sees a body until applyVisibility picks the right one for each player.
         entity = spawnBody(loc, plugin.profile(), plugin.fallbackProfile() == null);
+        if (!entity.isValid()) {                 // another plugin did not let her appear here
+            entity = null;
+            return;
+        }
         updateLook();
         syncTwin();
         plugin.applyVisibility(this);
@@ -450,6 +454,12 @@ final class Companion {
             Location spot = spotNear(p);
             out = true;
             spawnEntity(spot);
+            if (!isSpawned()) {
+                out = false;
+                lastCallAt = 0;
+                hint(p, "Здесь " + name + " не может появиться: место защищено. Отойди подальше и позови снова.");
+                return;
+            }
             poof();
             sound("minecraft:entity.allay.ambient_with_item", 0.8f, 1.3f);
             if (first) {
@@ -473,6 +483,7 @@ final class Companion {
 
     void follow(Player p) {
         if (!requireOut(p)) return;
+        if (task != null) endTask(null, null);
         mode = Mode.FOLLOW;
         say(p, "Иду за тобой!");
         save();
@@ -480,6 +491,7 @@ final class Companion {
 
     void stay(Player p) {
         if (!requireOut(p)) return;
+        if (task != null) endTask(null, null);
         mode = Mode.STAY;
         Location l = entity.getLocation();
         stayWorld = l.getWorld().getName();
@@ -512,6 +524,10 @@ final class Companion {
 
     void request(Player p, Action action) {
         if (!requireOut(p)) return;
+        if (task != null) {
+            say(p, "Я сейчас работаю (" + task.title + "). Сначала /mila stop ❤");
+            return;
+        }
         int need = action == Action.KISS ? s().kissAt() : s().hugAt();
         if (affection < need) {
             if (action == Action.KISS) say(p, "Давай не так быстро… Сначала погуляем вместе ❤");
@@ -633,7 +649,7 @@ final class Companion {
         hint(p, "Сейчас: " + where);
         if (task != null) {
             String pr = task.progress();
-            hint(p, "Занята: " + task.title + (pr.isEmpty() ? "" : " (" + pr + ")") + ". Остановить: /mila stop");
+            hint(p, "Работа: " + task.title + (pr.isEmpty() ? "" : " (" + pr + ")") + ". Остановить: /mila stop");
         }
         String chestText = chest == null || chest.getWorld() == null ? "не выбран (/mila chest)"
                 : !chest.getWorld().equals(p.getWorld()) ? "в другом мире"
@@ -647,7 +663,7 @@ final class Companion {
     void rename(Player p, String newName) {
         String n = newName.trim();
         if (!n.matches("[\\p{L}\\p{N} _-]{2,16}")) {
-            hint(p, "Имя: от 2 до 16 букв или цифр. Пример: /mila name Мила");
+            hint(p, "Имя: от 2 до 16 букв или цифр. Пример: /mila name Lily");
             return;
         }
         name = n;
@@ -855,9 +871,13 @@ final class Companion {
     }
 
     private void respawn(Player p, long now) {
-        if (now < spawnNotBefore || p.isDead() || p.getGameMode() == GameMode.SPECTATOR) return;
+        if (now < spawnNotBefore || p.isDead() || p.getGameMode() == GameMode.SPECTATOR || !plugin.authed(p)) return;
         if (mode == Mode.FOLLOW) {
             spawnEntity(spotNear(p));
+            if (!isSpawned()) {
+                spawnNotBefore = now + 100;           // a protected place: try again in 5 seconds
+                return;
+            }
             poof();
             if (greetOnSpawn) {
                 say(p, "Привет, {player}! Я скучала ❤");
@@ -1047,20 +1067,49 @@ final class Companion {
         }
     }
 
+    private DigPathFinder.Search followSearch;
+    private long followSearchNanos;
+
+    /**
+     * Following and walking back to her waiting spot. The path search runs in slices of the shared per-tick budget
+     * (a long detour around a ravine must not freeze the server); meanwhile she keeps walking the previous path.
+     */
     private void walkTowards(Location goal, double stopDist, double speedPerSecond) {
         Location cur = entity.getLocation();
         if (cur.distance(goal) <= stopDist) {
             path = List.of();
+            followSearch = null;
             return;
         }
         replanTimer--;
         boolean need = replanTimer <= 0 || (idx >= path.size() && replanTimer <= 15);
-        if (need && (Body.grounded(cur) || Body.inWater(cur))) {
-            PathFinder.Result res = PathFinder.find(cur.getWorld(), cur.getBlockX(), (int) Math.floor(cur.getY() + 0.01), cur.getBlockZ(),
-                    goal.getX(), goal.getY(), goal.getZ(), stopDist, s().pathNodes());
-            path = res.path();
-            idx = 0;
-            replanTimer = 20;
+        if ((need || followSearch != null) && (Body.grounded(cur) || Body.inWater(cur))) {
+            if (followSearch == null) {
+                followSearch = new DigPathFinder.Search(cur.getWorld(), cur.getBlockX(), (int) Math.floor(cur.getY() + 0.01), cur.getBlockZ(),
+                        DigPathFinder.near(goal.getX(), goal.getY(), goal.getZ(), stopDist), null, s().pathNodes());
+                followSearchNanos = 0;
+            }
+            long budget = plugin.pathBudget();
+            if (budget > 0) {
+                long t0 = System.nanoTime();
+                DigPathFinder.Result res = followSearch.run(t0 + budget);
+                long used = System.nanoTime() - t0;
+                plugin.usePathBudget(used);
+                followSearchNanos += used;
+                if (res != null) {
+                    if (followSearchNanos >= 15_000_000 && s().debug()) {
+                        plugin.getLogger().info("[" + ownerName + "] follow search took " + followSearchNanos / 1_000_000 + " ms in slices");
+                    }
+                    followSearch = null;
+                    List<int[]> found = res.path();
+                    Location now = entity.getLocation();
+                    // a search started before she was moved (teleport, unstuck) is thrown away: never slide through walls
+                    boolean fresh = found.isEmpty() || Math.abs(found.get(0)[0] + 0.5 - now.getX()) + Math.abs(found.get(0)[2] + 0.5 - now.getZ()) <= 3.5;
+                    path = fresh ? found : List.of();
+                    idx = 0;
+                    replanTimer = fresh ? 20 : 0;
+                }
+            }
         }
         if (idx < path.size()) step(cur, speedPerSecond);
     }
@@ -1239,7 +1288,7 @@ final class Companion {
         removeTickets();
         updateTag();
         updateLook();
-        if (p != null && reason != null && t != null) say(p, "Я больше не " + t.title + ": " + reason + ".");
+        if (p != null && reason != null && t != null) say(p, "Пришлось бросить работу (" + t.title + "): " + reason + ".");
     }
 
     /** Keeps the chunks around her loaded while she works, even when her owner walks away. */
@@ -1318,6 +1367,10 @@ final class Companion {
         if (breakProgress < breakTotal) return BUSY;
         sendCrack(b, 0f);
         breakBlock = null;
+        if (plugin.protectedBlock(b, owner)) {
+            forbidden.add(b);
+            return FAILED;
+        }
         int slot = Mining.bestTool(bag, b);
         ItemStack tool = slot < 0 ? null : bag.getItem(slot);
         BlockBreakEvent ev = new BlockBreakEvent(b, owner);
@@ -1364,6 +1417,7 @@ final class Companion {
 
     /** Puts a block down as her owner would: other plugins can refuse (claims). True when it stayed. */
     boolean place(Player owner, Block where, Block against, Material type) {
+        if (plugin.protectedBlock(where, owner)) return false;
         BlockState before = where.getState();
         where.setType(type, true);
         BlockPlaceEvent ev = new BlockPlaceEvent(where, before, against, new ItemStack(type), owner, true, EquipmentSlot.HAND);
@@ -1550,8 +1604,15 @@ final class Companion {
         save();
     }
 
-    void toggleLight(Player p) {
-        light = !light;
+    /** /mila light [on|off]: without an argument it switches. */
+    void setLight(Player p, String arg) {
+        if (arg == null) light = !light;
+        else if (arg.equalsIgnoreCase("on") || arg.equalsIgnoreCase("вкл") || arg.equalsIgnoreCase("да")) light = true;
+        else if (arg.equalsIgnoreCase("off") || arg.equalsIgnoreCase("выкл") || arg.equalsIgnoreCase("нет")) light = false;
+        else {
+            hint(p, "Например: /mila light on  или  /mila light off");
+            return;
+        }
         if (light) {
             say(p, "Буду ставить факелы, где темно!");
             if (count(it -> it.getType() == Material.TORCH) == 0) hint(p, "Положи факелы в её рюкзак: /mila bag");

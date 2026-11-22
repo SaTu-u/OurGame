@@ -37,7 +37,8 @@ record Settings(
         List<String> clickPhrases,
         boolean debug,
         int callCooldown,
-        boolean keepDugBlocks) {
+        boolean keepDugBlocks,
+        int pathBudgetMs) {
 
     static Settings load(FileConfiguration c, Logger log) {
         Key texture;
@@ -88,6 +89,7 @@ record Settings(
                 c.getStringList("click-phrases"),
                 c.getBoolean("debug", false),
                 Math.max(0, c.getInt("call-cooldown-seconds", 30)),
-                c.getBoolean("keep-dug-blocks", false));
+                c.getBoolean("keep-dug-blocks", false),
+                Math.max(1, c.getInt("path-budget-ms", 4)));
     }
 }

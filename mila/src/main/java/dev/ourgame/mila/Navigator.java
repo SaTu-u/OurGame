@@ -37,7 +37,13 @@ final class Navigator {
         bestH = Double.MAX_VALUE;
         badPlans = 0;
         obstacle = null;
+        search = null;
     }
+
+    private DigPathFinder.Search search;
+    private long searchTime;
+    /** Break time per block type with her current tools; the bag rarely changes during one search. */
+    private final java.util.Map<org.bukkit.Material, Double> ticksByType = new java.util.EnumMap<>(org.bukkit.Material.class);
 
     /**
      * One tick toward the goal.
@@ -45,7 +51,12 @@ final class Navigator {
      * @param dig       may break natural blocks in the way
      * @param moving    the goal moves (a mob, a player): plan again twice a second
      */
+    private Player owner;
+    private long lastPlan = -100;
+
     int go(Player owner, DigPathFinder.Goal goal, double speed, boolean dig, boolean moving) {
+        this.owner = owner;
+        long now = c.plugin().tick();
         Location cur = c.entity.getLocation();
         int fx = cur.getBlockX(), fy = (int) Math.floor(cur.getY() + 0.01), fz = cur.getBlockZ();
         boolean onGround = Body.grounded(cur) || Body.inWater(cur);
@@ -64,24 +75,55 @@ final class Navigator {
             return ARRIVED;
         }
         replanIn--;
-        boolean need = idx >= path.size() ? replanIn <= 15 : replanIn <= 0;
-        if (need && onGround) {
-            World w = cur.getWorld();
-            DigPathFinder.BreakCost cost = dig ? this::breakCost : null;
-            DigPathFinder.Result res = DigPathFinder.find(w, fx, fy, fz, goal, cost, c.settings().pathNodes() * (dig ? 3 : 1));
+        // a still goal is planned again only when the path runs out; a moving one twice a second
+        boolean need = (idx >= path.size() && now - lastPlan >= 5) || replanIn <= 0;
+        if ((need || search != null) && onGround) {
+            if (search == null) {
+                World w = cur.getWorld();
+                ticksByType.clear();
+                DigPathFinder.BreakCost cost = dig ? this::breakCost : null;
+                search = new DigPathFinder.Search(w, fx, fy, fz, goal, cost, c.settings().pathNodes() * (dig ? 2 : 1));
+                searchTime = 0;
+            }
+            // the search gets a slice of the shared per-tick budget and goes on next tick when it runs out
+            long budget = c.plugin().pathBudget();
+            if (budget <= 0) return MOVING;
+            long t0 = System.nanoTime();
+            DigPathFinder.Result res = search.run(t0 + budget);
+            long used = System.nanoTime() - t0;
+            c.plugin().usePathBudget(used);
+            searchTime += used;
+            if (res == null) return MOVING;
+            if (c.settings().debug() && (searchTime >= 15_000_000 || res.path().isEmpty())) {
+                c.plugin().getLogger().info("path search " + searchTime / 1_000_000 + " ms, " + res.path().size() + " steps, reached="
+                        + res.reachedGoal() + ", dig=" + dig + ", she is at " + fx + " " + fy + " " + fz + ", " + search.describe());
+            }
+            search = null;
+            lastPlan = now;
+            Location here = c.entity.getLocation();
+            if (!res.path().isEmpty() && Math.abs(res.path().get(0)[0] + 0.5 - here.getX()) + Math.abs(res.path().get(0)[2] + 0.5 - here.getZ()) > 3.5) {
+                path = List.of();                          // she was moved while the search ran: plan again from here
+                replanIn = 0;
+                return MOVING;
+            }
             path = res.path();
             idx = 0;
-            replanIn = moving ? 10 : 40;
+            replanIn = moving ? 10 : 400;
             if (!res.reachedGoal()) {
                 if (res.bestH() < bestH - 0.5) {
                     bestH = res.bestH();
                     badPlans = 0;
                 } else if (++badPlans > 4) {
+                    if (c.settings().debug()) c.plugin().getLogger().info("navigator: stuck (no progress in 5 plans)");
                     return STUCK;
                 }
             }
             if (path.isEmpty()) {
-                if (++badPlans > 4) return STUCK;
+                if (res.reachedGoal()) return MOVING;      // she is there already; the next tick reports ARRIVED
+                if (++badPlans > 4) {
+                    if (c.settings().debug()) c.plugin().getLogger().info("navigator: stuck (no path)");
+                    return STUCK;
+                }
                 return MOVING;
             }
         }
@@ -121,9 +163,14 @@ final class Navigator {
 
     /** Ticks to break a block on the way, or -1 when she must not. */
     private double breakCost(Block b) {
-        if (!Mining.natural(b.getType()) || c.forbidden.contains(b) || Mining.avoidBreaking(b)) return -1;
-        int slot = Mining.bestTool(c.bag, b);
-        ItemStack tool = slot < 0 ? null : c.bag.getItem(slot);
-        return Mining.breakTicks(b, tool);
+        if (!Mining.natural(b.getType()) || c.forbidden.contains(b) || Mining.avoidBreaking(b) || c.plugin().protectedBlock(b, owner)) return -1;
+        Double t = ticksByType.get(b.getType());
+        if (t == null) {
+            int slot = Mining.bestTool(c.bag, b);
+            ItemStack tool = slot < 0 ? null : c.bag.getItem(slot);
+            t = (double) Mining.breakTicks(b, tool);
+            ticksByType.put(b.getType(), t);
+        }
+        return t;
     }
 }
