@@ -1,0 +1,25 @@
+name: Auction
+version: '1.0.0'
+main: dev.ourgame.auction.AuctionPlugin
+api-version: '26.2'
+description: 'Player auction paid in items (diamonds by default), in a classic chest menu: /ah'
+authors: [Claude]
+commands:
+  ah:
+    description: Аукцион
+    usage: /<command> [sell|my|box|search|help]
+    aliases: [auction, auc, аук, аукцион]
+    permission: auction.use
+permissions:
+  auction.use:
+    description: Use the auction
+    default: true
+  auction.admin:
+    description: Remove any lot (Shift + right click in the menu), /ah reload
+    default: op
+  auction.unlimited:
+    description: No limit on the number of lots
+    default: op
+  auction.creative:
+    description: Sell while in creative mode
+    default: false

@@ -1,0 +1,13 @@
+# Auction: players trade items for items. /ah opens the market (a chest menu).
+# Prices are paid in items; only plain ones count (no custom name, no enchantments).
+
+currency: diamond          # what /ah sell <price> asks for when no currency is given
+
+# What sellers may ask as payment (/ah sell <price> <currency>). Empty list = any item.
+currencies: [diamond, emerald, iron_ingot, gold_ingot, netherite_ingot, copper_ingot, coal, lapis_lazuli, redstone, quartz, experience_bottle]
+
+max-price: 2304            # the most a lot can cost (36 stacks)
+max-listings: 10           # lots per player at once (auction.unlimited: no limit)
+duration-hours: 48         # a lot that is not sold in this time goes back to the seller's box
+announce: true             # tell everyone in chat about new lots
+banned-items: []           # item ids that cannot be sold, e.g. [bedrock, barrier]
